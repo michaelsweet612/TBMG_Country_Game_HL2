@@ -61,7 +61,7 @@ if defined SDK_EXE (
     echo.
     echo Launching TBMG as its own standalone Source Engine game...
     cd /d "%SDK_DIR%"
-    start "" "%SDK_EXE%" -steam -game "%MOD_DIR%"
+    start "" "%SDK_EXE%" -steam -game "%MOD_DIR%" +ai_norebuildgraph 1
     exit /b 0
 )
 

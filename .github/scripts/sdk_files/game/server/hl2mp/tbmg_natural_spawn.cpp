@@ -16,6 +16,7 @@
 #include "ai_node.h"
 #include "datacache/imdlcache.h"
 #include "entitylist.h"
+#include "ai_networkmanager.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -23,6 +24,19 @@
 extern ConVar tbmg_natural_spawn;
 extern ConVar tbmg_natural_spawn_interval;
 extern ConVar tbmg_natural_spawn_max;
+
+// v2.4.0 settings (server-side, archived so the TBMG Settings window and config.cfg keep them).
+ConVar tbmg_npc_limit( "tbmg_npc_limit", "48", FCVAR_ARCHIVE, "Natural spawning pauses while this many NPCs (map + spawned) are alive. Keeps the AI from overloading and freezing.", true, 8.0f, true, 200.0f );
+ConVar tbmg_npc_watchdog( "tbmg_npc_watchdog", "1", FCVAR_ARCHIVE, "Automatically wake up and re-path NPCs that stop moving." );
+ConVar tbmg_npc_watchdog_time( "tbmg_npc_watchdog_time", "8", FCVAR_ARCHIVE, "Seconds an NPC may stand still before the watchdog nudges it.", true, 3.0f, true, 60.0f );
+ConVar tbmg_spawn_citizens( "tbmg_spawn_citizens", "1", FCVAR_ARCHIVE, "Natural spawning may create Rebels/Citizens." );
+ConVar tbmg_spawn_combine( "tbmg_spawn_combine", "1", FCVAR_ARCHIVE, "Natural spawning may create Combine/Metrocops." );
+ConVar tbmg_spawn_monsters( "tbmg_spawn_monsters", "1", FCVAR_ARCHIVE, "Natural spawning may create Zombies/Headcrabs/Antlions." );
+ConVar tbmg_spawn_min_dist( "tbmg_spawn_min_dist", "950", FCVAR_ARCHIVE, "Closest distance to a player a natural NPC may spawn.", true, 300.0f, true, 4000.0f );
+ConVar tbmg_spawn_max_dist( "tbmg_spawn_max_dist", "4200", FCVAR_ARCHIVE, "Farthest distance from a player a natural NPC may spawn.", true, 800.0f, true, 12000.0f );
+ConVar tbmg_despawn_dist( "tbmg_despawn_dist", "5500", FCVAR_ARCHIVE, "Naturally spawned NPCs farther than this from every player are removed.", true, 1500.0f, true, 16000.0f );
+
+extern bool g_bAIDisabledByUser;
 
 namespace
 {
@@ -82,11 +96,13 @@ namespace
 		{ "npc_antlion",       NULL, NULL, HULL_MEDIUM, 0.0f, 3, false },
 	};
 
-	const float TBMG_SPAWN_MIN_PLAYER_DIST    = 950.0f;
-	const float TBMG_SPAWN_MAX_PLAYER_DIST    = 4200.0f;
+	#define TBMG_SPAWN_MIN_PLAYER_DIST tbmg_spawn_min_dist.GetFloat()
+	#define TBMG_SPAWN_MAX_PLAYER_DIST MAX( tbmg_spawn_max_dist.GetFloat(), tbmg_spawn_min_dist.GetFloat() + 200.0f )
 	const float TBMG_SPAWN_MIN_MAP_SPAWN_DIST = 600.0f;
 	const float TBMG_SPAWN_MIN_NPC_SPACING    = 280.0f;
-	const float TBMG_SPAWN_DESPAWN_DIST       = 5500.0f;
+	#define TBMG_SPAWN_DESPAWN_DIST MAX( tbmg_despawn_dist.GetFloat(), TBMG_SPAWN_MAX_PLAYER_DIST + 300.0f )
+	const float TBMG_WATCHDOG_INTERVAL       = 2.0f;
+	const float TBMG_WATCHDOG_MOVE_EPSILON   = 24.0f;
 	const float TBMG_PATROL_UPDATE_INTERVAL   = 4.0f;
 	const float TBMG_WALL_CLEARANCE_RADIUS    = 12.0f;
 	const int   TBMG_MAX_ENTITY_SAFE_CAP      = 1600;
@@ -107,6 +123,13 @@ namespace
 	int   s_nSkippedStuck = 0;
 	int   s_nLastCandidateCount = 0;
 	bool  s_bLastNodeCheckLinked = true;
+
+	// Watchdog bookkeeping, indexed by entity index (serial number detects index reuse).
+	Vector s_vWatchPos[ MAX_EDICTS ];
+	float  s_flWatchStillSince[ MAX_EDICTS ];
+	int    s_iWatchSerial[ MAX_EDICTS ];
+	float  s_flNextWatchdogTime = 0.0f;
+	int    s_nWatchdogNudges = 0;
 }
 
 static bool IsBigCityMap( void )
@@ -176,6 +199,10 @@ static void NudgeNPCIntoPatrol( CAI_BaseNPC *pNPC, bool bUseCombinePatrol )
 		return;
 
 	if ( pNPC->GetEnemy() != NULL || pNPC->GetState() != NPC_STATE_IDLE || pNPC->IsMoving() )
+		return;
+
+	// Flying/rolling/static NPCs (scanners, manhacks, rollermines, turrets) have no walking patrol.
+	if ( pNPC->GetNavType() != NAV_GROUND || FClassnameIs( pNPC, "npc_turret_floor" ) || FClassnameIs( pNPC, "npc_rollermine" ) )
 		return;
 
 	if ( bUseCombinePatrol )
@@ -396,6 +423,25 @@ static const NaturalSpawnEntry_t &PickEntryForPosition( const Vector &pos, bool 
 	return PickWeightedFromPool( s_MetrocopPool, ARRAYSIZE( s_MetrocopPool ) );
 }
 
+static bool IsMonsterClassname( const char *pszClassname )
+{
+	return !IsResistanceClassname( pszClassname ) && !IsCombineClassname( pszClassname );
+}
+
+static bool IsFactionAllowed( const char *pszClassname )
+{
+	if ( IsResistanceClassname( pszClassname ) )
+		return tbmg_spawn_citizens.GetBool();
+	if ( IsCombineClassname( pszClassname ) )
+		return tbmg_spawn_combine.GetBool();
+	return tbmg_spawn_monsters.GetBool();
+}
+
+static bool AnyFactionAllowed( void )
+{
+	return tbmg_spawn_citizens.GetBool() || tbmg_spawn_combine.GetBool() || tbmg_spawn_monsters.GetBool();
+}
+
 static int GatherCandidateNodes( const CUtlVector< CBasePlayer * > &players, CUtlVector< int > &candidates, bool bRequireLinks )
 {
 	candidates.RemoveAll();
@@ -498,6 +544,8 @@ static bool TrySpawnAtCandidateNode( CAI_Node *pNode, const CUtlVector< CBasePla
 
 	bool bPowerPlantSoldier = false;
 	const NaturalSpawnEntry_t &entry = PickEntryForPosition( nodePos, bPowerPlantSoldier );
+	if ( !IsFactionAllowed( entry.pszClassname ) )
+		return false;
 
 	Vector spawnPos;
 	if ( !ComputeClearSpawnOrigin( nodePos, entry, spawnPos ) )
@@ -571,6 +619,120 @@ static bool TrySpawnAtCandidateNode( CAI_Node *pNode, const CUtlVector< CBasePla
 	return true;
 }
 
+//-----------------------------------------------------------------------------
+// Watchdog: NPCs that stand still too long get woken up and re-pathed, and a
+// stray global "AI disabled" flag (not set by the player) is cleared.
+//-----------------------------------------------------------------------------
+static bool IsWatchdogExempt( CAI_BaseNPC *pNPC )
+{
+	return FClassnameIs( pNPC, "npc_turret_floor" ) || FClassnameIs( pNPC, "npc_crow" ) ||
+	       FClassnameIs( pNPC, "npc_pigeon" ) || FClassnameIs( pNPC, "npc_seagull" ) ||
+	       FClassnameIs( pNPC, "npc_bullseye" ) || FClassnameIs( pNPC, "npc_enemyfinder" ) ||
+	       pNPC->GetState() == NPC_STATE_SCRIPT || pNPC->IsInAScript() || pNPC->GetParent() != NULL;
+}
+
+static bool UnfreezeNPC( CAI_BaseNPC *pNPC, bool bForce )
+{
+	if ( !pNPC || !pNPC->IsAlive() || pNPC->IsMarkedForDeletion() || IsWatchdogExempt( pNPC ) )
+		return false;
+
+	if ( pNPC->GetSleepState() != AISS_AWAKE )
+	{
+		pNPC->Wake( false );
+	}
+
+	// In a fight but frozen: make it pick a fresh schedule (new cover/line of fire).
+	if ( pNPC->GetEnemy() != NULL )
+	{
+		if ( bForce || gpGlobals->curtime - pNPC->GetLastAttackTime() > 4.0f )
+		{
+			pNPC->ClearSchedule( "TBMG watchdog: NPC stopped moving" );
+			return true;
+		}
+		return false;
+	}
+
+	if ( pNPC->IsMoving() && !bForce )
+		return false;
+
+	pNPC->ClearSchedule( "TBMG watchdog: NPC stopped moving" );
+	if ( pNPC->GetNavType() == NAV_GROUND && pNPC->GetState() != NPC_STATE_COMBAT &&
+	     !FClassnameIs( pNPC, "npc_rollermine" ) )
+	{
+		if ( FClassnameIs( pNPC, "npc_combine_s" ) || FClassnameIs( pNPC, "npc_metropolice" ) )
+		{
+			variant_t emptyVar;
+			pNPC->AcceptInput( "StartPatrolling", NULL, NULL, emptyVar, 0 );
+		}
+		pNPC->SetSchedule( SCHED_PATROL_WALK );
+	}
+	return true;
+}
+
+static void TBMG_NPCWatchdog_Think( void )
+{
+	if ( gpGlobals->curtime < s_flNextWatchdogTime )
+		return;
+	s_flNextWatchdogTime = gpGlobals->curtime + TBMG_WATCHDOG_INTERVAL;
+
+	if ( ( CAI_BaseNPC::m_nDebugBits & bits_debugDisableAI ) && !g_bAIDisabledByUser && tbmg_npc_watchdog.GetBool() )
+	{
+		CAI_BaseNPC::m_nDebugBits &= ~bits_debugDisableAI;
+		Msg( "[TBMG Watchdog] AI was disabled without the player asking. Re-enabled NPC AI.\n" );
+	}
+
+	if ( !tbmg_npc_watchdog.GetBool() )
+		return;
+
+	const float flStillLimit = tbmg_npc_watchdog_time.GetFloat();
+	const float flEpsSqr = TBMG_WATCHDOG_MOVE_EPSILON * TBMG_WATCHDOG_MOVE_EPSILON;
+
+	CAI_BaseNPC **ppAIs = g_AI_Manager.AccessAIs();
+	const int nAIs = g_AI_Manager.NumAIs();
+	for ( int i = 0; i < nAIs; ++i )
+	{
+		CAI_BaseNPC *pNPC = ppAIs[i];
+		if ( !pNPC || !pNPC->edict() )
+			continue;
+
+		const int idx = pNPC->entindex();
+		if ( idx <= 0 || idx >= MAX_EDICTS )
+			continue;
+
+		const int serial = pNPC->GetRefEHandle().GetSerialNumber();
+		const Vector &pos = pNPC->GetAbsOrigin();
+		if ( s_iWatchSerial[idx] != serial || pos.DistToSqr( s_vWatchPos[idx] ) > flEpsSqr )
+		{
+			s_iWatchSerial[idx] = serial;
+			s_vWatchPos[idx] = pos;
+			s_flWatchStillSince[idx] = gpGlobals->curtime;
+			continue;
+		}
+
+		if ( gpGlobals->curtime - s_flWatchStillSince[idx] < flStillLimit )
+			continue;
+
+		if ( UnfreezeNPC( pNPC, false ) )
+		{
+			++s_nWatchdogNudges;
+		}
+		// Give it a fresh window before checking again.
+		s_flWatchStillSince[idx] = gpGlobals->curtime;
+	}
+}
+
+static int CountLiveNPCs( void )
+{
+	int n = 0;
+	CAI_BaseNPC **ppAIs = g_AI_Manager.AccessAIs();
+	for ( int i = 0; i < g_AI_Manager.NumAIs(); ++i )
+	{
+		if ( ppAIs[i] && ppAIs[i]->IsAlive() && !ppAIs[i]->IsMarkedForDeletion() )
+			++n;
+	}
+	return n;
+}
+
 void TBMG_NaturalSpawn_Precache( void )
 {
 	TBMG_NaturalSpawn_Reset();
@@ -628,6 +790,9 @@ void TBMG_NaturalSpawn_Reset( void )
 	s_nSkippedStuck = 0;
 	s_nLastCandidateCount = 0;
 	s_bLastNodeCheckLinked = true;
+	s_flNextWatchdogTime = ( gpGlobals ? gpGlobals->curtime : 0.0f ) + 5.0f;
+	s_nWatchdogNudges = 0;
+	memset( s_iWatchSerial, 0xFF, sizeof( s_iWatchSerial ) );
 }
 
 void TBMG_NaturalSpawn_Think( void )
@@ -639,8 +804,9 @@ void TBMG_NaturalSpawn_Think( void )
 	GatherActivePlayers( players );
 	PruneTrackedNPCs( players );
 	TBMG_UpdatePatrollingNPCs();
+	TBMG_NPCWatchdog_Think();
 
-	if ( !tbmg_natural_spawn.GetBool() )
+	if ( !tbmg_natural_spawn.GetBool() || !AnyFactionAllowed() )
 	{
 		s_flNextSpawnTime = gpGlobals->curtime + 1.0f;
 		return;
@@ -664,6 +830,10 @@ void TBMG_NaturalSpawn_Think( void )
 		return;
 
 	if ( gEntList.NumberOfEntities() >= TBMG_MAX_ENTITY_SAFE_CAP )
+		return;
+
+	// Too many NPCs alive overall (map NPCs count too) is what makes the AI fall behind and freeze.
+	if ( CountLiveNPCs() >= tbmg_npc_limit.GetInt() )
 		return;
 
 	CUtlVector< int > candidateNodes;
@@ -696,10 +866,14 @@ CON_COMMAND( tbmg_natural_spawn_status, "Print status of TBMG node-based natural
 	PruneTrackedNPCs( players );
 
 	const int nTotalNodes = g_pBigAINet ? g_pBigAINet->NumNodes() : 0;
-	Msg( "[TBMG Natural Spawn] enabled=%d interval=%.1f max=%d nodes=%d candidates=%d(%s) active=%d total_spawned=%d skipped_blocked=%d entities=%d\n",
+	Msg( "[TBMG Natural Spawn] enabled=%d interval=%.1f max=%d npcs_alive=%d/%d watchdog_nudges=%d ai_graph_loaded=%d nodes=%d candidates=%d(%s) active=%d total_spawned=%d skipped_blocked=%d entities=%d\n",
 		tbmg_natural_spawn.GetInt(),
 		tbmg_natural_spawn_interval.GetFloat(),
 		tbmg_natural_spawn_max.GetInt(),
+		CountLiveNPCs(),
+		tbmg_npc_limit.GetInt(),
+		s_nWatchdogNudges,
+		( g_pAINetworkManager && g_pAINetworkManager->NetworksLoaded() ) ? 1 : 0,
 		nTotalNodes,
 		s_nLastCandidateCount,
 		s_bLastNodeCheckLinked ? "linked" : "unlinked_fallback",
@@ -733,4 +907,35 @@ CON_COMMAND( tbmg_natural_spawn_clear, "Remove all currently tracked naturally s
 	}
 	s_TrackedNPCs.Purge();
 	Msg( "[TBMG Natural Spawn] Removed %d naturally spawned NPCs.\n", nRemoved );
+}
+
+CON_COMMAND( tbmg_npc_unfreeze, "Wake up every NPC and make frozen ones pick a new path." )
+{
+	if ( !UTIL_IsCommandIssuedByServerAdmin() )
+		return;
+
+	if ( ( CAI_BaseNPC::m_nDebugBits & bits_debugDisableAI ) )
+	{
+		CAI_BaseNPC::m_nDebugBits &= ~bits_debugDisableAI;
+		g_bAIDisabledByUser = false;
+	}
+
+	int nWoken = 0;
+	CAI_BaseNPC **ppAIs = g_AI_Manager.AccessAIs();
+	for ( int i = 0; i < g_AI_Manager.NumAIs(); ++i )
+	{
+		if ( UnfreezeNPC( ppAIs[i], true ) )
+			++nWoken;
+	}
+
+	if ( g_pAINetworkManager && !g_pAINetworkManager->NetworksLoaded() )
+	{
+		Msg( "[TBMG] Warning: this map's AI node graph is not loaded, so NPCs cannot walk. Reinstall the map's .ain file from the release.\n" );
+	}
+	Msg( "[TBMG] Unfroze %d NPCs (%d alive).\n", nWoken, CountLiveNPCs() );
+}
+
+CON_COMMAND( tbmg_npc_count, "Print how many NPCs are alive right now." )
+{
+	Msg( "[TBMG] NPCs alive: %d (limit for natural spawning: %d)\n", CountLiveNPCs(), tbmg_npc_limit.GetInt() );
 }

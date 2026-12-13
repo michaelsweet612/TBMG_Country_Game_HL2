@@ -1,0 +1,7 @@
+"MainCity2 RP"
+{
+	"map"		"gm_bigcity_improved_rp"
+	"image"		"map_thumbs/gm_bigcity_improved"
+	"comment"	"Roleplay version of MainCity2 with extra buildings and the same city-wide battles."
+	"lock"		"0"
+}

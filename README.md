@@ -1,6 +1,6 @@
 # TBMG: Country & MainCity2 — Standalone 64-Bit Source Engine Edition
 
-**TBMG: Country & MainCity2** (`v2.3.0`) is a standalone **64-bit Source Engine** game built directly on **Source SDK Base 2013 Multiplayer** (`AppID 243750`). It runs in its own self-contained mod directory (`tbmg/`) — **neither Half-Life 2 nor Garry's Mod is required**.
+**TBMG: Country & MainCity2** (`v2.4.0`) is a standalone **64-bit Source Engine** game built directly on **Source SDK Base 2013 Multiplayer** (`AppID 243750`). It runs in its own self-contained mod directory (`tbmg/`) — **neither Half-Life 2 nor Garry's Mod is required**.
 
 ---
 
@@ -10,6 +10,7 @@
 - [Quick Start & Installation](#quick-start--installation)
 - [Maps & Play Game Selector](#maps--play-game-selector)
 - [Natural Spawning Settings](#natural-spawning-settings)
+- [What's New in v2.4.0](#whats-new-in-v240)
 - [What's New in v2.3.0](#whats-new-in-v230)
 - [What's New in v2.2.0](#whats-new-in-v220)
 - [Core Gameplay Features](#core-gameplay-features)
@@ -33,7 +34,7 @@
 ### Option A — Standalone Release Download (Recommended)
 
 1. Install and launch **Steam**, and install the free **Source SDK Base 2013 Multiplayer** (`AppID 243750` from **Steam → Library → Tools**).
-2. Download **`TBMG_Standalone_Source2013_v2.3.0.zip`** from the [Releases](https://github.com/michaelsweet612/TBMG_Country_Game_HL2/releases) page and extract the entire folder.
+2. Download **`TBMG_Standalone_Source2013_v2.4.0.zip`** from the [Releases](https://github.com/michaelsweet612/TBMG_Country_Game_HL2/releases) page and extract the entire folder.
 3. Double-click **`Play_TBMG.bat`** (or **`Play_TBMG (Needs Steam).bat`**).
    - The launcher automatically detects **Source SDK Base 2013 Multiplayer** across standard Steam library drives and the Windows Registry, prefers `hl2_win64.exe` (falling back to `hl2.exe` if unavailable), and opens `steam://install/243750` if you prompt it to install the SDK.
 4. On the **Main Menu**, click **PLAY GAME** to open the **Select Map** window and pick your map.
@@ -90,6 +91,23 @@ You can toggle dynamic NPC world population directly in the in-game settings men
 | `tbmg_natural_spawn_max` | `14` | Maximum concurrent naturally spawned NPCs allowed alive at once (with entity budget safety cap). |
 | `tbmg_natural_spawn_status` | *(command)* | Prints current node counts, linked candidate count, active tracked NPC count, total spawned, and current entity count. |
 | `tbmg_natural_spawn_clear` | *(command)* | Immediately removes all currently tracked naturally spawned NPCs. |
+
+---
+
+## What's New in v2.4.0
+
+- **NPC freeze fixes**:
+  - The engine can no longer "rebuild" and overwrite the AI node graphs (`ai_norebuildgraph 1` in `autoexec.cfg` and the launcher). A bad rebuild leaves NPCs with nowhere to walk.
+  - NPCs get their full think time every frame (`ai_use_frame_think_limits 0`), so big battles no longer stall NPC movement.
+  - New **Unfreeze NPCs** button (Main Menu, or **F9**) wakes every NPC and sends them back on patrol.
+  - C++ (next DLL build): natural spawning now stops when too many NPCs are alive in total (`tbmg_npc_limit`, default 48, counts map NPCs too), plus an automatic watchdog (`tbmg_npc_watchdog`) that re-paths NPCs standing still too long, and `tbmg_npc_unfreeze` / `tbmg_npc_count` commands.
+- **Way bigger Main Menu**: Quick Play for every map, Restart Map, Unfreeze NPCs, spawn Rebel/Combine squads and a zombie horde, Buggy, Airboat, Full Arsenal, Heal Up, God Mode, Slow Motion, Remove All NPCs, and setting switches.
+- **More settings**:
+  - Main Menu setting switches: Natural Spawning on/off, NPC Amount (Low/Medium/High), Difficulty (Easy/Normal/Hard), Graphics (Fast/Quality). Presets live in `tbmg/cfg/presets/`.
+  - **Options → Keyboard** now lists every TBMG action (spawning, god mode, slow motion, unfreeze, presets…) so you can bind any of them.
+  - C++ (next DLL build): new archived settings `tbmg_spawn_citizens`, `tbmg_spawn_combine`, `tbmg_spawn_monsters`, `tbmg_spawn_min_dist`, `tbmg_spawn_max_dist`, `tbmg_despawn_dist`, `tbmg_npc_watchdog_time`.
+- **New hotkeys**: F9 Unfreeze NPCs, F10 Slow motion, F11 Rebel squad, F12 Combine squad.
+- **MainCity2 RP** now shows up in **Play Game**.
 
 ---
 
@@ -236,4 +254,5 @@ TBMG_Country_MainCity2/
 
 - **"Source SDK Base 2013 Multiplayer was not found"**: Install **Source SDK Base 2013 Multiplayer** in Steam (**Library → Tools**, `AppID 243750`). Make sure Steam is open before running `Play_TBMG (Needs Steam).bat`.
 - **Map fails to load or tiny 1 KB `.bsp` files (when cloned with `git clone`)**: You have Git LFS pointer files instead of the map binaries. Install Git LFS and run `git lfs pull`, or download the prebuilt Release ZIP instead.
+- **NPCs stopped moving**: Press **F9** (or **Main Menu → Unfreeze NPCs**). If it keeps happening, lower **NPC Amount** in the Main Menu. If NPCs never walk at all on a map, re-extract the release so the map's `.ain` node graph is restored.
 - **Natural spawning seems inactive or too crowded**: Check **Options → Difficulty → Natural spawning**, or open `~` console and run `tbmg_natural_spawn_status` to inspect candidate nodes (`nodes` / `candidates`), adjust `tbmg_natural_spawn_interval` / `tbmg_natural_spawn_max`, or run `tbmg_natural_spawn_clear` to despawn tracked NPCs.
