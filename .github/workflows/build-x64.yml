@@ -2,6 +2,14 @@ name: Build TBMG x64 Game DLLs
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Also package the full game and create a DRAFT release with this tag (e.g. v2.5.0). Leave empty to only build DLLs."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build-x64:
@@ -54,3 +62,37 @@ jobs:
             sdk_src/game/mod_hl2mp/bin/x64/client.dll
             sdk_src/game/mod_hl2mp/bin/x64/server.dll
           if-no-files-found: error
+
+      - name: Checkout full game (with LFS maps) for packaging
+        if: ${{ inputs.release_tag != '' }}
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          path: pkg_src
+
+      - name: Package standalone release ZIP
+        if: ${{ inputs.release_tag != '' }}
+        shell: pwsh
+        run: |
+          $name = "TBMG_Standalone_Source2013_${{ inputs.release_tag }}"
+          New-Item -ItemType Directory -Force -Path "out/$name" | Out-Null
+          Copy-Item -Recurse pkg_src/tbmg "out/$name/tbmg"
+          Copy-Item -Recurse pkg_src/source_engine "out/$name/source_engine"
+          Copy-Item pkg_src/README.md, "pkg_src/Play_TBMG.bat", "pkg_src/Play_TBMG (Needs Steam).bat" "out/$name/"
+          Remove-Item -Force -ErrorAction SilentlyContinue "out/$name/source_engine/maps/MainCity2.vmf"
+          Copy-Item -Force sdk_src/game/mod_hl2mp/bin/x64/client.dll, sdk_src/game/mod_hl2mp/bin/x64/server.dll "out/$name/tbmg/bin/x64/"
+          Compress-Archive -Path "out/$name" -DestinationPath "out/$name.zip" -CompressionLevel Optimal
+          Copy-Item sdk_src/game/mod_hl2mp/bin/x64/client.dll out/client_x64.dll
+          Copy-Item sdk_src/game/mod_hl2mp/bin/x64/server.dll out/server_x64.dll
+          Get-Item "out/$name.zip" | Format-List Name, Length
+
+      - name: Create draft release
+        if: ${{ inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          $name = "TBMG_Standalone_Source2013_$tag"
+          $notes = "Draft built by CI from ${{ github.sha }}. See README 'What's New'."
+          gh release create $tag "out/$name.zip" out/client_x64.dll out/server_x64.dll --draft --target ${{ github.sha }} --title "TBMG: Country & MainCity2 - Standalone 64-Bit Source Engine $tag" --notes $notes --repo ${{ github.repository }}
