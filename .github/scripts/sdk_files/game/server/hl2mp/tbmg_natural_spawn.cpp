@@ -32,11 +32,20 @@ ConVar tbmg_npc_watchdog_time( "tbmg_npc_watchdog_time", "8", FCVAR_ARCHIVE, "Se
 ConVar tbmg_spawn_citizens( "tbmg_spawn_citizens", "1", FCVAR_ARCHIVE, "Natural spawning may create Rebels/Citizens." );
 ConVar tbmg_spawn_combine( "tbmg_spawn_combine", "1", FCVAR_ARCHIVE, "Natural spawning may create Combine/Metrocops." );
 ConVar tbmg_spawn_monsters( "tbmg_spawn_monsters", "1", FCVAR_ARCHIVE, "Natural spawning may create Zombies/Headcrabs/Antlions." );
-ConVar tbmg_spawn_min_dist( "tbmg_spawn_min_dist", "950", FCVAR_ARCHIVE, "Closest distance to a player a natural NPC may spawn.", true, 300.0f, true, 4000.0f );
+ConVar tbmg_spawn_min_dist( "tbmg_spawn_min_dist", "600", FCVAR_ARCHIVE, "Closest distance to a player a natural NPC may spawn.", true, 300.0f, true, 4000.0f );
 ConVar tbmg_spawn_max_dist( "tbmg_spawn_max_dist", "4200", FCVAR_ARCHIVE, "Farthest distance from a player a natural NPC may spawn.", true, 800.0f, true, 12000.0f );
 ConVar tbmg_despawn_dist( "tbmg_despawn_dist", "5500", FCVAR_ARCHIVE, "Naturally spawned NPCs farther than this from every player are removed.", true, 1500.0f, true, 16000.0f );
 
+ConVar tbmg_stream_spawning( "tbmg_stream_spawning", "1", FCVAR_ARCHIVE, "Things only spawn where you can't see them (around corners) and disappear after you lose sight of them." );
+ConVar tbmg_despawn_unseen_time( "tbmg_despawn_unseen_time", "12", FCVAR_ARCHIVE, "Seconds a spawned NPC must be out of every player's sight before it disappears.", true, 3.0f, true, 120.0f );
+ConVar tbmg_despawn_unseen_min_dist( "tbmg_despawn_unseen_min_dist", "1400", FCVAR_ARCHIVE, "Out-of-sight NPCs closer than this never disappear.", true, 300.0f, true, 8000.0f );
+
 extern bool g_bAIDisabledByUser;
+
+// From tbmg_grigori_brother.inc (compiled into npc_monk.cpp).
+bool TBMG_IsPlayerFollower( CBaseEntity *pEnt );
+void TBMG_Brother_Think( void );
+void TBMG_Brother_ResetForMap( void );
 
 namespace
 {
@@ -129,6 +138,7 @@ namespace
 	float  s_flWatchStillSince[ MAX_EDICTS ];
 	int    s_iWatchSerial[ MAX_EDICTS ];
 	float  s_flNextWatchdogTime = 0.0f;
+	float  s_flLastSeenByPlayer[ MAX_EDICTS ];
 	int    s_nWatchdogNudges = 0;
 }
 
@@ -171,9 +181,23 @@ static float MinDistSqrToPlayers( const Vector &pos, const CUtlVector< CBasePlay
 	return flBestSqr;
 }
 
+static bool IsPointVisibleToAnyPlayer( const Vector &pos, const CUtlVector< CBasePlayer * > &players, CBaseEntity *pIgnore = NULL )
+{
+	for ( int i = 0; i < players.Count(); ++i )
+	{
+		trace_t tr;
+		CTraceFilterSkipTwoEntities filter( players[i], pIgnore, COLLISION_GROUP_NONE );
+		UTIL_TraceLine( players[i]->EyePosition(), pos, MASK_OPAQUE, &filter, &tr );
+		if ( tr.fraction >= 1.0f )
+			return true;
+	}
+	return false;
+}
+
 static void PruneTrackedNPCs( const CUtlVector< CBasePlayer * > &players )
 {
 	const float flDespawnDistSqr = TBMG_SPAWN_DESPAWN_DIST * TBMG_SPAWN_DESPAWN_DIST;
+	const float flUnseenMinDistSqr = tbmg_despawn_unseen_min_dist.GetFloat() * tbmg_despawn_unseen_min_dist.GetFloat();
 
 	for ( int i = s_TrackedNPCs.Count() - 1; i >= 0; --i )
 	{
@@ -185,7 +209,38 @@ static void PruneTrackedNPCs( const CUtlVector< CBasePlayer * > &players )
 			continue;
 		}
 
-		if ( players.Count() > 0 && MinDistSqrToPlayers( pNPC->GetAbsOrigin(), players ) > flDespawnDistSqr )
+		// People following the player never disappear.
+		if ( TBMG_IsPlayerFollower( pNPC ) )
+			continue;
+
+		if ( players.Count() <= 0 )
+			continue;
+
+		const float flDistSqr = MinDistSqrToPlayers( pNPC->GetAbsOrigin(), players );
+		if ( flDistSqr > flDespawnDistSqr )
+		{
+			UTIL_Remove( pNPC );
+			s_TrackedNPCs.FastRemove( i );
+			continue;
+		}
+
+		if ( !tbmg_stream_spawning.GetBool() )
+			continue;
+
+		const int idx = pNPC->entindex();
+		if ( idx <= 0 || idx >= MAX_EDICTS )
+			continue;
+
+		if ( IsPointVisibleToAnyPlayer( pNPC->EyePosition(), players, pNPC ) || pNPC->GetEnemy() != NULL && pNPC->GetEnemy()->IsPlayer() )
+		{
+			s_flLastSeenByPlayer[idx] = gpGlobals->curtime;
+			continue;
+		}
+
+		if ( s_flLastSeenByPlayer[idx] <= 0.0f )
+			s_flLastSeenByPlayer[idx] = gpGlobals->curtime;
+
+		if ( flDistSqr > flUnseenMinDistSqr && gpGlobals->curtime - s_flLastSeenByPlayer[idx] > tbmg_despawn_unseen_time.GetFloat() )
 		{
 			UTIL_Remove( pNPC );
 			s_TrackedNPCs.FastRemove( i );
@@ -472,6 +527,10 @@ static int GatherCandidateNodes( const CUtlVector< CBasePlayer * > &players, CUt
 		if ( IsNearAnyMapSpawnPoint( nodePos ) )
 			continue;
 
+		// "Around the corner": never pop in where a player can see.
+		if ( tbmg_stream_spawning.GetBool() && IsPointVisibleToAnyPlayer( nodePos + Vector( 0, 0, 40 ), players ) )
+			continue;
+
 		candidates.AddToTail( i );
 	}
 
@@ -615,6 +674,8 @@ static bool TrySpawnAtCandidateNode( CAI_Node *pNode, const CUtlVector< CBasePla
 
 	EHANDLE hNPC = pNPC;
 	s_TrackedNPCs.AddToTail( hNPC );
+	if ( pNPC->entindex() > 0 && pNPC->entindex() < MAX_EDICTS )
+		s_flLastSeenByPlayer[ pNPC->entindex() ] = gpGlobals->curtime;
 	++s_nTotalSpawned;
 	return true;
 }
@@ -793,6 +854,8 @@ void TBMG_NaturalSpawn_Reset( void )
 	s_flNextWatchdogTime = ( gpGlobals ? gpGlobals->curtime : 0.0f ) + 5.0f;
 	s_nWatchdogNudges = 0;
 	memset( s_iWatchSerial, 0xFF, sizeof( s_iWatchSerial ) );
+	memset( s_flLastSeenByPlayer, 0, sizeof( s_flLastSeenByPlayer ) );
+	TBMG_Brother_ResetForMap();
 }
 
 void TBMG_NaturalSpawn_Think( void )
@@ -805,6 +868,7 @@ void TBMG_NaturalSpawn_Think( void )
 	PruneTrackedNPCs( players );
 	TBMG_UpdatePatrollingNPCs();
 	TBMG_NPCWatchdog_Think();
+	TBMG_Brother_Think();
 
 	if ( !tbmg_natural_spawn.GetBool() || !AnyFactionAllowed() )
 	{

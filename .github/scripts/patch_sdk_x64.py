@@ -32,6 +32,15 @@ def replace_once(path: pathlib.Path, target: str, replacement: str) -> None:
     path.write_text(text.replace(t_norm, r_norm, 1), encoding="utf-8", errors="surrogateescape")
 
 
+def append_once(path: pathlib.Path, text: str) -> None:
+    content = path.read_text(encoding="utf-8", errors="surrogateescape")
+    newline = "\r\n" if "\r\n" in content else "\n"
+    t_norm = text.replace("\n", newline)
+    if t_norm in content:
+        return
+    path.write_text(content + t_norm, encoding="utf-8", errors="surrogateescape")
+
+
 def patch_sdk(sdk_root: pathlib.Path) -> None:
     src = sdk_root / "src"
 
@@ -592,6 +601,17 @@ def patch_sdk(sdk_root: pathlib.Path) -> None:
         "\tCapabilitiesAdd( bits_CAP_MOVE_SHOOT );\n\n"
         '\tm_spawnEquipment = AllocPooledString( "weapon_shotgun" );\n\n'
         "\tNPCInit();",
+    )
+
+    # 8b. TBMG "Father Brother" (npc_grigori_brother) from TbMg's Country Collection, derived from CNPC_Monk.
+    replace_once(
+        src / "game/server/hl2/npc_monk.cpp",
+        '#include "ai_behavior_lead.h"',
+        '#include "ai_behavior_lead.h"\n#include "ai_behavior_follow.h"\n#include "ai_squad.h"\n#include "ai_network.h"\n#include "ai_node.h"',
+    )
+    append_once(
+        src / "game/server/hl2/npc_monk.cpp",
+        '\n// TBMG: Father Brother (TbMg\'s Country Collection port)\n#include "hl2mp/tbmg_grigori_brother.inc"\n',
     )
 
     replace_once(
